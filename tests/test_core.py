@@ -110,3 +110,80 @@ def test_residual_blood_pool_is_detected():
 def test_threshold_bounds_are_inclusive():
     t = ps.threshold_lv_tissue(np.array([[-190, 242, 243, -191]]), np.ones((1, 4)), -190, 242)
     assert t.tolist() == [[True, True, False, False]]
+
+
+# Semi-automated mode
+
+def _setup(bridge_mm=0.0):
+    img, lv, rv, pm1, pm2, _ = make_phantom()
+    lv_center = np.array(ndimage.center_of_mass(lv))
+    septal = np.array(ndimage.center_of_mass(rv)) - lv_center
+    c1, c2 = (np.array(ndimage.center_of_mass(m)) for m in (pm1, pm2))
+    tissue = ps.threshold_lv_tissue(img, lv)
+    if bridge_mm:
+        tissue = tissue | (_cylinder(np.mgrid[:N, :N, :N].astype(float), c1, c2, bridge_mm) & lv)
+    # pm1 is the APM in this phantom (angularly farther from the septum)
+    assert ps.classify_apm_ppm(c1, c2, lv_center, septal)[0] == "APM"
+    return tissue, lv, septal, pm1, pm2, c1, c2
+
+
+def test_clicks_on_the_right_cores_reproduce_the_automated_masks():
+    tissue, lv, septal, _, _, c1, c2 = _setup()
+    auto = ps.split_papillary_muscles(tissue, lv, VOX, septal)
+    res = ps.split_papillary_muscles(tissue, lv, VOX, septal, clicks=[c1, c2])
+    assert res["split_method"] == "click_cores"
+    assert res["labelling_method"] == "operator_clicks"
+    assert res["septal_rule_agrees"] is True and res["qc_flag"] == ""
+    assert np.array_equal(auto["apm"], res["apm"]) and np.array_equal(auto["ppm"], res["ppm"])
+
+
+def test_operator_decides_which_muscle_is_which():
+    tissue, lv, septal, _, _, c1, c2 = _setup()
+    a = ps.split_papillary_muscles(tissue, lv, VOX, septal, clicks=[c1, c2])
+    b = ps.split_papillary_muscles(tissue, lv, VOX, septal, clicks=[c2, c1])
+    assert np.array_equal(a["apm"], b["ppm"]) and np.array_equal(a["ppm"], b["apm"])
+    assert b["septal_rule_agrees"] is False and b["qc_flag"] == "check"
+
+
+def test_marks_separate_fused_muscles():
+    # A bridge as thick as the muscles joins them; the automated mode mixes them up, any kind of mark restores both
+    tissue, lv, septal, pm1, pm2, c1, c2 = _setup(bridge_mm=4.5)
+    mid = (c1 + c2) / 2
+    line = [(mid - [7, 0, 0], mid + [7, 0, 0])]
+
+    def recovered(res):
+        return (res["apm"] & pm1).sum() / pm1.sum(), (res["ppm"] & pm2).sum() / pm2.sum()
+
+    assert min(recovered(ps.split_papillary_muscles(tissue, lv, VOX, septal))) < 0.1
+    for kwargs in ({"clicks": [c1, c2]}, {"cut_lines": line}, {"clicks": [c1, c2], "cut_lines": line}):
+        res = ps.split_papillary_muscles(tissue, lv, VOX, septal, **kwargs)
+        assert min(recovered(res)) > 0.9
+        assert not (res["apm"] & res["ppm"]).any()
+
+
+def test_cut_tissue_is_given_back():
+    tissue, lv, septal, _, _, c1, c2 = _setup(bridge_mm=3.0)
+    mid = (c1 + c2) / 2
+    line = [(mid - [7, 0, 0], mid + [7, 0, 0])]
+    res = ps.split_papillary_muscles(tissue, lv, VOX, septal, cut_lines=line)
+    tube = ps.cut_line_mask(tissue.shape, line, VOX) & tissue
+    assert res["cut_voxels"] == tube.sum() > 0 and res["n_cut_lines"] == 1
+    # Without the give-back step this would be 0; the clean-up may trim the thin middle of the bridge
+    assert ((res["apm"] | res["ppm"]) & tube).sum() > 0.5 * tube.sum()
+
+
+def test_far_click_and_wrong_number_of_clicks_are_rejected():
+    tissue, lv, septal, _, _, c1, c2 = _setup()
+    empty = np.array(ndimage.center_of_mass(lv))
+    for clicks in ([empty, c2], [c1]):
+        try:
+            ps.split_papillary_muscles(tissue, lv, VOX, septal, clicks=clicks)
+        except ps.SplitError:
+            pass
+        else:
+            raise AssertionError("SplitError expected")
+
+
+def test_variant_follows_from_the_marks():
+    assert [ps.variant_from_marks(*m) for m in ((0, 0), (2, 0), (0, 1), (2, 3))] == list(ps.VARIANTS)
+    assert ps.available_variants("clicks_cut") == ("clicks_cut", "auto", "clicks", "cut")
