@@ -4,3 +4,5 @@ __pycache__/
 *.seg.nrrd
 *.tsv
 processing_log.csv
+*_inputs.json
+processing_log_older_*.csv
